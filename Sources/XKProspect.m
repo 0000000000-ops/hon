@@ -575,9 +575,10 @@ static void XKPSetDataModel(id self, SEL selector, id model) {
     __weak XKProspect *weakSelf = self;
 
     // contextValidator：账号没变、任务还活着
-    BOOL (^validator)(void) = ^{
+    // 必须显式写 ^BOOL —— 否则 && 表达式被推断成 int，跟 BOOL(^)(void) 不匹配
+    BOOL (^validator)(void) = ^BOOL(void) {
         XKProspect *strong = weakSelf;
-        return strong != nil && strong.daq_active && [XKPAccountID() isEqualToString:accountID];
+        return (BOOL)(strong != nil && strong.daq_active && [XKPAccountID() isEqualToString:accountID]);
     };
 
     dispatch_async(dispatch_get_main_queue(), ^{
