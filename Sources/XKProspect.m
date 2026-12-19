@@ -304,9 +304,7 @@ static void XKPSetDataModel(id self, SEL selector, id model) {
             added += 1;
         }
     }
-    // 每条入队尝试都打一条诊断（前几条带样本），不管成功失败
-    static NSUInteger ingestProbe = 0;
-    ingestProbe += 1;
+    // 每条入队尝试都打一条诊断（带样本），不管成功失败
     NSDictionary *sample = comments.firstObject ?: @{};
     XKPLog(@"ingest-result", @{@"batch":@(batch), @"added":@(added),
         @"rejUid":@(rejectUserId), @"rejSelf":@(rejectSelf), @"rejDup":@(rejectDup),
