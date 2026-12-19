@@ -2,6 +2,7 @@
 #import "XKCommon.h"
 #import "XKBlock.h"
 #import "XCANativeActions.h"
+#import "XKNetHarvest.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <ctype.h>
@@ -78,6 +79,12 @@ static NSString *XKPRead(NSString *name) {
 
 /// UI 面板进度回调（纯追加，不改原有日志落盘逻辑）
 static void (^gXKPProgressLine)(NSString *line) = nil;
+static NSMutableArray<NSString *> *gXKPLogBuffer = nil;
+static NSUInteger const gXKPLogBufferMax = 200;
+
+static NSArray<NSString *> *XKPLogBufferSnapshot(void) {
+    @synchronized (gXKPLogBuffer) { return gXKPLogBuffer ? [gXKPLogBuffer copy] : @[]; }
+}
 
 static void XKPLog(NSString *step, NSDictionary *detail) {
     NSMutableDictionary *event = [detail mutableCopy] ?: [NSMutableDictionary dictionary];
@@ -86,15 +93,23 @@ static void XKPLog(NSString *step, NSDictionary *detail) {
     XKLogEvent(event);
 
     // 给面板展示的一行短文本：只挑关键字段，避免把整包日志塞进 UI
-    void (^callback)(NSString *) = gXKPProgressLine;
-    if (!callback) return;
     NSMutableArray<NSString *> *parts = [NSMutableArray array];
-    for (NSString *key in @[@"userId", @"key", @"nick", @"noteId", @"ownerId", @"followed", @"sent", @"reason", @"error", @"count", @"queued", @"processed"]) {
+    for (NSString *key in @[@"userId", @"key", @"nick", @"noteId", @"ownerId", @"followed", @"sent", @"reason", @"error",
+                            @"count", @"queued", @"processed", @"hits", @"cardClass", @"modelClass", @"classes", @"note", @"targets"]) {
         id value = event[key];
         if (value && ![value isKindOfClass:NSNull.class]) [parts addObject:[NSString stringWithFormat:@"%@=%@", key, value]];
     }
     NSString *line = [NSString stringWithFormat:@"[%@] %@", step, [parts componentsJoinedByString:@" "]];
-    dispatch_async(dispatch_get_main_queue(), ^{ callback(line); });
+
+    // 常驻缓冲：即使面板关了也继续记，重开时能回填历史
+    if (!gXKPLogBuffer) gXKPLogBuffer = [NSMutableArray array];
+    @synchronized (gXKPLogBuffer) {
+        [gXKPLogBuffer addObject:line];
+        while (gXKPLogBuffer.count > gXKPLogBufferMax) [gXKPLogBuffer removeObjectAtIndex:0];
+    }
+
+    void (^callback)(NSString *) = gXKPProgressLine;
+    if (callback) dispatch_async(dispatch_get_main_queue(), ^{ callback(line); });
 }
 
 @interface XKProspect ()
@@ -124,11 +139,23 @@ static void XKPLog(NSString *step, NSDictionary *detail) {
 /// 与 XCARuntime 的 ModernCommentCardStateModel.setDataModel: hook 共用同一 selector。
 /// 保存 method 原有 IMP 并优先调用，因此两个 hook 可以串成链，互不覆盖。
 static void (*gXKPOriginalSetDataModel)(id, SEL, id) = NULL;
+static NSUInteger gXKPHookHitCount = 0;
+static NSTimeInterval gXKPLastProbeTime = 0;
 
 static void XKPSetDataModel(id self, SEL selector, id model) {
     if (gXKPOriginalSetDataModel) gXKPOriginalSetDataModel(self, selector, model);
     XKProspect *prospect = [XKProspect shared];
     if (!prospect.daq_active) return;
+
+    // 诊断：确认 hook 是否真的被触发。前 5 次必打，之后每 2 秒一条，避免刷屏。
+    gXKPHookHitCount += 1;
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    if (gXKPHookHitCount <= 5 || now - gXKPLastProbeTime > 2.0) {
+        gXKPLastProbeTime = now;
+        XKPLog(@"hook-hit", @{@"hits":@(gXKPHookHitCount),
+                              @"cardClass":NSStringFromClass([self class]) ?: @"?",
+                              @"modelClass":model ? NSStringFromClass([model class]) : @"nil"});
+    }
     @try { [prospect daq_collectFromCard:self model:model]; }
     @catch (NSException *exception) { XKPLog(@"collect-throw", @{@"error":exception.reason ?: @"unknown"}); }
 }
@@ -216,6 +243,9 @@ static void XKPSetDataModel(id self, SEL selector, id model) {
                        @"messageSet":@(message.length > 0), @"targets":@(targets.count),
                        @"source":@"ui-sheet"});
 
+    // 启动任务时确保内置抓包已安装（纯后台抓评论，不依赖页面渲染）
+    [[XKNetHarvest shared] install];
+
     __weak XKProspect *weakSelf = self;
     dispatch_async(self.daq_workQueue, ^{
         [weakSelf daq_resolveTargets];
@@ -233,6 +263,38 @@ static void XKPSetDataModel(id self, SEL selector, id model) {
     gXKPProgressLine = [callback copy];
 }
 
+- (NSArray<NSString *> *)recentLogLines {
+    return XKPLogBufferSnapshot();
+}
+
+#pragma mark 网络层抓包旁路入队
+
+- (void)ingestNetworkComments:(NSArray<NSDictionary *> *)comments noteID:(NSString *)noteID {
+    if (!self.daq_active || !comments.count) return;
+    NSString *accountID = XKPAccountID();
+    NSUInteger added = 0;
+    @synchronized (self) {
+        for (NSDictionary *row in comments) {
+            NSString *userID = row[@"userID"] ?: @"";
+            NSString *commentID = row[@"commentID"] ?: @"";
+            NSString *rowNote = row[@"noteID"] ?: noteID ?: @"";
+            if (!XKPIsUserId(userID) || !commentID.length) continue;
+            if ([userID isEqualToString:accountID]) continue;
+            if ([self.daq_seenComments containsObject:commentID]) continue;
+            [self.daq_seenComments addObject:commentID];
+            [self.daq_queue addObject:@{@"userID":userID, @"commentID":commentID, @"noteID":rowNote,
+                                        @"ownerID":row[@"ownerID"] ?: @"", @"nickname":row[@"nickname"] ?: @"",
+                                        @"source":@"network"}];
+            added += 1;
+        }
+    }
+    if (added) {
+        XKPLog(@"network-ingested", @{@"added":@(added), @"totalInBatch":@(comments.count),
+                                      @"queued":@(self.daq_queue.count), @"noteId":noteID ?: @""});
+        [self daq_startDraining];
+    }
+}
+
 - (void)addTargets:(NSArray<NSString *> *)targets {
     @synchronized (self) {
         for (NSString *raw in targets) {
@@ -248,7 +310,8 @@ static void XKPSetDataModel(id self, SEL selector, id model) {
                   @"targetKeys":self.daq_targetKeys.copy, @"resolvedUserIDs":self.daq_targets.copy,
                   @"queued":@(self.daq_queue.count), @"processed":@(self.daq_processed),
                   @"limit":@(self.daq_limit), @"pause":@(self.daq_pause),
-                  @"messageSet":@(self.daq_message.length > 0) };
+                  @"messageSet":@(self.daq_message.length > 0),
+                  @"harvest":[XKNetHarvest.shared diagnostics] };
     }
 }
 
@@ -293,6 +356,22 @@ static void XKPSetDataModel(id self, SEL selector, id model) {
 #pragma mark Hook 安装
 
 - (void)daq_installHook {
+    // 诊断：把候选类是否存在的调查结果打到日志，方便定位版本不匹配
+    NSArray *candidates = @[
+        @"_TtC12XYNoteModule27ModernCommentCardStateModel",
+        @"ModernCommentCardStateModel",
+        @"XYPFCommentViewController",
+        @"XYPHNoteComment",
+        @"XYCommentListResponse",
+        @"_TtC12XYNoteModels21XYCommentListResponse"
+    ];
+    NSMutableArray<NSString *> *present = [NSMutableArray array];
+    for (NSString *name in candidates) {
+        Class c = NSClassFromString(name);
+        [present addObject:[NSString stringWithFormat:@"%@=%@", name, c ? @"YES" : @"no"]];
+    }
+    XKPLog(@"hook-probe", @{@"classes":[present componentsJoinedByString:@" | "]});
+
     Class cls = NSClassFromString(@"_TtC12XYNoteModule27ModernCommentCardStateModel");
     SEL selector = NSSelectorFromString(@"setDataModel:");
     Method method = cls ? class_getInstanceMethod(cls, selector) : NULL;
@@ -301,7 +380,10 @@ static void XKPSetDataModel(id self, SEL selector, id model) {
                                   @"selector":@"setDataModel:", @"note":@"版本不匹配，需要重新抓包适配"});
         return;
     }
-    if (gXKPOriginalSetDataModel) return;
+    if (gXKPOriginalSetDataModel) {
+        XKPLog(@"hook-already", @{@"note":@"hook 已安装，跳过"});
+        return;
+    }
     gXKPOriginalSetDataModel = (void (*)(id, SEL, id))method_getImplementation(method);
     method_setImplementation(method, (IMP)XKPSetDataModel);
     XKPLog(@"hook-installed", @{@"class":NSStringFromClass(cls), @"selector":@"setDataModel:"});
@@ -310,38 +392,59 @@ static void XKPSetDataModel(id self, SEL selector, id model) {
 #pragma mark 评论区采集
 
 - (void)daq_collectFromCard:(id)card model:(id)model {
-    if (![NSThread isMainThread] || !self.daq_active) return;
-    if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
+    if (![NSThread isMainThread]) { XKPLog(@"collect-skip", @{@"reason":@"not-main-thread"}); return; }
+    if (!self.daq_active) { XKPLog(@"collect-skip", @{@"reason":@"not-active"}); return; }
+    if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
+        XKPLog(@"collect-skip", @{@"reason":@"background"}); return;
+    }
 
     id dataModel = XKPCall0(model, @"dataModel") ?: model;
     id subject = XKPCall0(dataModel, @"subjectInfo");
     NSString *noteID = XKPStr(card, @"noteId", 192) ?: XKPStr(subject, @"noteId", 192);
     NSString *ownerID = XKPStr(card, @"noteAuthorId", 128) ?: XKPStr(subject, @"authorId", 128) ?: XKPStr(subject, @"noteUserId", 128);
 
-    // 只认目标博主笔记下的评论；拿不到博主身份时宁可不采，避免抓错人
-    BOOL ownerOK = NO;
-    if (self.daq_allowUnknownOwner && !ownerID.length) ownerOK = YES;
-    else if (ownerID.length) {
-        @synchronized (self) { ownerOK = [self.daq_targets containsObject:ownerID]; }
-    }
-    if (!ownerOK) return;
-
     id comment = XKPCall0(model, @"comment") ?: model;
     id user = XKPCall0(comment, @"user");
     NSString *userID = XKPStr(user, @"userid", 128) ?: XKPStr(user, @"userId", 128);
     NSString *commentID = XKPStr(comment, @"commentId", 192);
+    NSString *nickname = XKPStr(user, @"nickname", 256) ?: @"";
     NSString *accountID = XKPAccountID();
-    if (!XKPIsUserId(userID) || !commentID.length || !noteID.length) return;
-    if ([userID isEqualToString:accountID]) return;
+
+    // 诊断：每个卡片把抓到的字段打出来（前 5 张必打，之后每 2 秒一条）
+    static NSUInteger probeCount = 0;
+    static NSTimeInterval lastProbe = 0;
+    probeCount += 1;
+    NSTimeInterval probeNow = NSDate.date.timeIntervalSince1970;
+    if (probeCount <= 5 || probeNow - lastProbe > 2.0) {
+        lastProbe = probeNow;
+        XKPLog(@"collect-probe", @{@"noteId":noteID ?: @"", @"ownerId":ownerID ?: @"",
+                                   @"userId":userID ?: @"", @"commentId":commentID ?: @"",
+                                   @"nick":nickname, @"account":accountID ?: @""});
+    }
+
+    // 放宽匹配：只要能抓到评论者 userId 就入队。ownerID 只作记录，不再强制等于目标博主。
+    // 用户的使用方式是「打开目标博主的评论区 -> 抓里面所有评论者」。
+    if (!userID.length || !commentID.length) {
+        XKPLog(@"collect-drop", @{@"reason":@"no-user-or-comment-id", @"noteId":noteID ?: @""});
+        return;
+    }
+    if (!XKPIsUserId(userID)) {
+        XKPLog(@"collect-drop", @{@"reason":@"userid-not-24hex", @"userId":userID});
+        return;
+    }
+    if ([userID isEqualToString:accountID]) {
+        XKPLog(@"collect-drop", @{@"reason":@"is-self", @"userId":userID});
+        return;
+    }
 
     @synchronized (self) {
         if ([self.daq_seenComments containsObject:commentID]) return;
         [self.daq_seenComments addObject:commentID];
-        [self.daq_queue addObject:@{@"userID":userID, @"commentID":commentID, @"noteID":noteID,
-                                    @"ownerID":ownerID ?: @"", @"nickname":XKPStr(user, @"nickname", 256) ?: @""}];
+        [self.daq_queue addObject:@{@"userID":userID, @"commentID":commentID, @"noteID":noteID ?: @"",
+                                    @"ownerID":ownerID ?: @"", @"nickname":nickname}];
     }
-    XKPLog(@"candidate-queued", @{@"userId":userID, @"noteId":noteID, @"ownerId":ownerID ?: @"",
-                                  @"queued":@(self.daq_queue.count)});
+    XKPLog(@"candidate-queued", @{@"userId":userID, @"noteId":noteID ?: @"", @"ownerId":ownerID ?: @"",
+                                  @"nick":nickname, @"queued":@(self.daq_queue.count)});
     [self daq_startDraining];
 }
 
@@ -482,6 +585,8 @@ __attribute__((constructor)) static void XKProspectEntry(void) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             [[XKProspect shared] installIfConfigured];
+            // 内置网络抓包常驻安装：评论列表接口响应会旁路给 XKProspect
+            [[XKNetHarvest shared] install];
         });
     }
 }

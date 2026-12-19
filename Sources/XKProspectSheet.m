@@ -163,7 +163,25 @@ static NSArray<NSString *> *XKPParseTargets(NSString *text) {
     [self layoutInside];
 }
 
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    // 面板关掉不影响后台任务；重开时回填历史日志并按真实状态同步按钮
+    NSArray<NSString *> *lines = [[XKProspect shared] recentLogLines];
+    if (lines.count) {
+        self.output.text = [lines componentsJoinedByString:@"\n"];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self.output scrollRangeToVisible:NSMakeRange(self.output.text.length, 0)];
+        });
+    }
+    BOOL active = [[[XKProspect shared] diagnostics][@"active"] boolValue];
+    self.running = active;
+    self.startButton.hidden = NO;
+    self.stopButton.hidden = !active;
+    [self layoutInside];
+}
+
 - (void)dealloc {
+    // 只在自己还是当前回调持有者时清空，避免新面板的回调被旧面板误清
     [[XKProspect shared] setProgressLineCallback:nil];
 }
 

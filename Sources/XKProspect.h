@@ -41,6 +41,13 @@ NS_ASSUME_NONNULL_BEGIN
 /// 设置面板进度回调（每行一条短文本，已在主线程）。传 nil 取消。
 - (void)setProgressLineCallback:(nullable void (^)(NSString *line))callback;
 
+/// 面板重开时回填历史日志（最近 200 行）；任务在后台跑，不受面板开关影响。
+- (NSArray<NSString *> *)recentLogLines;
+
+/// 网络层抓包旁路：把评论列表里的评论者批量入队（每条含 userID/commentID/noteID）。
+/// 由 XKNetHarvest 调用；不依赖 UI / hook 卡片渲染。
+- (void)ingestNetworkComments:(NSArray<NSDictionary *> *)comments noteID:(nullable NSString *)noteID;
+
 @end
 
 NS_ASSUME_NONNULL_END
