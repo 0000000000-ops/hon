@@ -48,6 +48,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// 由 XKNetHarvest 调用；不依赖 UI / hook 卡片渲染。
 - (void)ingestNetworkComments:(NSArray<NSDictionary *> *)comments noteID:(nullable NSString *)noteID;
 
+/// 供 XKNetHarvest 写日志：同时进 events.jsonl 和面板显示。
++ (void)harvestLog:(NSString *)step detail:(nullable NSDictionary *)detail;
+
 @end
 
 NS_ASSUME_NONNULL_END

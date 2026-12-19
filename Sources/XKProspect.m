@@ -267,6 +267,10 @@ static void XKPSetDataModel(id self, SEL selector, id model) {
     return XKPLogBufferSnapshot();
 }
 
++ (void)harvestLog:(NSString *)step detail:(NSDictionary *)detail {
+    XKPLog(step, detail ?: @{});
+}
+
 #pragma mark 网络层抓包旁路入队
 
 - (void)ingestNetworkComments:(NSArray<NSDictionary *> *)comments noteID:(NSString *)noteID {

@@ -15,6 +15,9 @@
 
 static NSMutableDictionary<NSString *, NSValue *> *gNHOriginals = nil;
 static NSMutableDictionary<NSString *, NSString *> *gNHCoverage = nil;
+/// delegate 模式下，用 associated object 在每个 task 上攒响应 body
+static char gNHDelegateBufferKey;
+static char gNHDelegateURLKey;
 
 static NSString *NHKey(Class cls, SEL sel) {
     return [NSString stringWithFormat:@"%@|%@", NSStringFromClass(cls), NSStringFromSelector(sel)];
@@ -104,7 +107,7 @@ static BOOL NHHook(Class cls, NSString *name, const char *encoding, IMP wrapper)
     if ([payload isKindOfClass:NSData.class]) {
         NSData *data = (NSData *)payload;
         if (!data.length || data.length > 8 * 1024 * 1024) {
-            XKLogEvent(@{@"tag":@"harvest", @"step":@"body-skip", @"bytes":@(data.length)});
+            [XKProspect harvestLog:@"hv-body-skip" detail:@{@"bytes":@(data.length)}];
             return;
         }
         decoded = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
@@ -114,8 +117,8 @@ static BOOL NHHook(Class cls, NSString *name, const char *encoding, IMP wrapper)
     NSArray *comments = [data[@"comments"] isKindOfClass:NSArray.class] ? data[@"comments"] :
                         ([root[@"comments"] isKindOfClass:NSArray.class] ? root[@"comments"] : nil);
     if (!comments) {
-        XKLogEvent(@{@"tag":@"harvest", @"step":@"no-comments", @"path":path,
-                     @"keys":[[root allKeys] componentsJoinedByString:@","]});
+        [XKProspect harvestLog:@"hv-no-comments" detail:@{@"path":path,
+             @"keys":[[root allKeys] componentsJoinedByString:@","]}];
         return;
     }
 
@@ -132,8 +135,8 @@ static BOOL NHHook(Class cls, NSString *name, const char *encoding, IMP wrapper)
         [rows addObject:@{@"userID":userID, @"commentID":commentID,
                           @"noteID":noteID ?: @"", @"nickname":nick}];
     }
-    XKLogEvent(@{@"tag":@"harvest", @"step":@"parsed", @"path":path,
-                 @"rawCount":@(comments.count), @"validCount":@(rows.count)});
+    [XKProspect harvestLog:@"hv-parsed" detail:@{@"path":path,
+        @"rawCount":@(comments.count), @"validCount":@(rows.count)}];
     strong.commentsFound += rows.count;
     [[XKProspect shared] ingestNetworkComments:rows.copy noteID:nil];
 }
@@ -156,7 +159,7 @@ static id NHWrapRequestCompletion(id originalCompletion, NSURLRequest *request) 
         if (cb) cb(data, response, error);
         NSURL *url = response.URL ?: capturedURL;
         @try { [[XKNetHarvest shared] harvestResponseData:data URL:url]; }
-        @catch (NSException *e) { XKLogEvent(@{@"tag":@"harvest", @"step":@"throw", @"error":e.reason ?: @""}); }
+        @catch (NSException *e) { [XKProspect harvestLog:@"hv-throw" detail:@{@"error":e.reason ?: @""}]; }
     };
     return wrapped;
 }
@@ -169,7 +172,7 @@ static id NHWrapURLCompletion(id originalCompletion, NSURL *URL) {
         if (cb) cb(data, response, error);
         NSURL *url = response.URL ?: capturedURL;
         @try { [[XKNetHarvest shared] harvestResponseData:data URL:url]; }
-        @catch (NSException *e) { XKLogEvent(@{@"tag":@"harvest", @"step":@"throw", @"error":e.reason ?: @""}); }
+        @catch (NSException *e) { [XKProspect harvestLog:@"hv-throw" detail:@{@"error":e.reason ?: @""}]; }
     };
     return wrapped;
 }
@@ -196,6 +199,48 @@ static id NHDataTaskWithURLCompletion(id self, SEL selector, NSURL *URL, id comp
     return ((id (*)(id, SEL, id, id))original)(self, selector, URL, wrapped);
 }
 
+#pragma mark - delegate 路径 hook（小红书评论接口多走这条）
+
+/// URLSession:dataTask:didReceiveData: —— 攒 body
+static void NHDelegateData(id object, SEL selector, NSURLSession *session, NSURLSessionDataTask *task, NSData *data) {
+    @try {
+        if ([task isKindOfClass:NSURLSessionTask.class] && [data isKindOfClass:NSData.class]) {
+            NSMutableData *buffer = objc_getAssociatedObject(task, &gNHDelegateBufferKey);
+            if (!buffer) {
+                buffer = [NSMutableData data];
+                objc_setAssociatedObject(task, &gNHDelegateBufferKey, buffer, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+            if (buffer.length + data.length <= 8 * 1024 * 1024) [buffer appendData:data];
+        }
+    } @catch (__unused NSException *e) {}
+    NSValue *boxed = nil;
+    NSString *key = NHKey(object_getClass(object), selector);
+    @synchronized (gNHOriginals) { boxed = gNHOriginals[key]; }
+    IMP original = boxed ? (IMP)boxed.pointerValue : NULL;
+    if (original) ((void (*)(id, SEL, id, id, id))original)(object, selector, session, task, data);
+}
+
+/// URLSession:task:didCompleteWithError: —— 请求结束，解析攒下来的 body
+static void NHDelegateComplete(id object, SEL selector, NSURLSession *session, NSURLSessionTask *task, NSError *error) {
+    @try {
+        if ([task isKindOfClass:NSURLSessionTask.class]) {
+            NSMutableData *buffer = objc_getAssociatedObject(task, &gNHDelegateBufferKey);
+            NSURL *url = task.response.URL ?: objc_getAssociatedObject(task, &gNHDelegateURLKey);
+            NSURL *effective = url ?: [task.originalRequest URL];
+            if (buffer.length && effective) {
+                @try { [[XKNetHarvest shared] harvestResponseData:buffer.copy URL:effective]; }
+                @catch (NSException *e) { [XKProspect harvestLog:@"hv-throw" detail:@{@"error":e.reason ?: @""}]; }
+            }
+            objc_setAssociatedObject(task, &gNHDelegateBufferKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    } @catch (__unused NSException *e) {}
+    NSValue *boxed = nil;
+    NSString *key = NHKey(object_getClass(object), selector);
+    @synchronized (gNHOriginals) { boxed = gNHOriginals[key]; }
+    IMP original = boxed ? (IMP)boxed.pointerValue : NULL;
+    if (original) ((void (*)(id, SEL, id, id, id))original)(object, selector, session, task, error);
+}
+
 - (void)install {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{ [self install]; });
@@ -217,8 +262,29 @@ static id NHDataTaskWithURLCompletion(id self, SEL selector, NSURL *URL, id comp
         NHHook(cls, @"dataTaskWithRequest:completionHandler:", "@32@0:8@16@?24", (IMP)NHDataTaskWithRequestCompletion);
         NHHook(cls, @"dataTaskWithURL:completionHandler:", "@32@0:8@16@?24", (IMP)NHDataTaskWithURLCompletion);
     }
-    XKLogEvent(@{@"tag":@"harvest", @"step":@"installed", @"candidates":@(targets.count),
-                 @"coverage":gNHCoverage.copy ?: @{}});
+
+    // delegate 模式：hook 实现 URLSession:dataTask:didReceiveData: 的类（通常是 App 内部代理）
+    unsigned int dcount = 0;
+    Class *allClasses = objc_copyClassList(&dcount);
+    NSUInteger delegateHooked = 0;
+    for (unsigned int i = 0; i < dcount; i++) {
+        Class cls = allClasses[i];
+        const char *image = class_getImageName(cls);
+        NSString *imagePath = image ? [NSString stringWithUTF8String:image] : @"";
+        // 只 hook App 自己的类（跟 V33 一样的过滤），避免动系统类
+        if (![imagePath hasPrefix:[NSBundle.mainBundle.bundlePath stringByAppendingString:@"/"]]) continue;
+        Method dm = class_getInstanceMethod(cls, NSSelectorFromString(@"URLSession:dataTask:didReceiveData:"));
+        Method cm = class_getInstanceMethod(cls, NSSelectorFromString(@"URLSession:task:didCompleteWithError:"));
+        if (dm && cm) {
+            if (NHHook(cls, @"URLSession:dataTask:didReceiveData:", "v40@0:8@16@24@32", (IMP)NHDelegateData)) delegateHooked += 1;
+            NHHook(cls, @"URLSession:task:didCompleteWithError:", "v40@0:8@16@24@32", (IMP)NHDelegateComplete);
+        }
+    }
+    free(allClasses);
+
+    // 保存请求 URL：hook dataTaskWithRequest: 把 URL 关联到 task，delegate 完成时可取
+    [XKProspect harvestLog:@"hv-installed" detail:@{@"candidates":@(targets.count),
+        @"delegateHooked":@(delegateHooked), @"coverage":gNHCoverage.copy ?: @{}}];
 }
 
 @end
