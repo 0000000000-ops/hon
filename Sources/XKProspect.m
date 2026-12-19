@@ -79,6 +79,13 @@ static NSString *XKPUserID(id object) {
     return XKPStr(object, @"userId", 128) ?: XKPStr(object, @"userid", 128) ?: XKPStr(object, @"user_id", 128);
 }
 
+/// 安全的 method 编码比对：method 存在且编码非空且完全相等才返回 YES。
+static BOOL XKPMethodABI(Method method, const char *expected) {
+    if (!method) return NO;
+    const char *enc = method_getTypeEncoding(method);
+    return enc && strcmp(enc, expected) == 0;
+}
+
 /// 直接调原生发送，绕过 XCANativeActions 的 validateChat/chatAccounts 绑定表
 /// （那套假设 24 位 ID，且需要先把 chat 注册进它自己的表）。
 static id XKPSendText(NSString *text, id chat, NSError **error) {
@@ -598,11 +605,11 @@ static void XKPSetDataModel(id self, SEL selector, id model) {
 /// 宽松校验 chat：只认类 + userId 字符串相等 + 非群聊，不卡 24 位。
 - (BOOL)daq_chatValid:(id)chat userID:(NSString *)userID {
     if (![chat isKindOfClass:NSClassFromString(@"XYPMMessageChatUserModel")]) return NO;
-    if (![[XKPUserID(chat) stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet()] isEqualToString:userID]) return NO;
+    if (![[XKPUserID(chat) stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] isEqualToString:userID]) return NO;
     BOOL known = NO;
     BOOL group = NO;
     Method m = chat ? class_getInstanceMethod(object_getClass(chat), NSSelectorFromString(@"isGroup")) : NULL;
-    if (m && strcmp(method_getTypeEncoding(m), "B16@0:8") == 0) {
+    if (XKPMethodABI(m, "B16@0:8")) {
         group = ((BOOL (*)(id, SEL))objc_msgSend)(chat, NSSelectorFromString(@"isGroup"));
         known = YES;
     }
@@ -614,9 +621,9 @@ static void XKPSetDataModel(id self, SEL selector, id model) {
 - (id)daq_prepareChatLoose:(NSString *)userID account:(NSString *)account error:(NSString **)reasonOut {
     // 来源1：XYPMMessageChatModel -> asUserModel
     id chat = XKPCall1((id)NSClassFromString(@"XYPMMessageDataBaseManager"), @"chatWithChatUserId:", userID);
-    id owner = XKPStr(chat, @"ownerUserId", 128);
+    NSString *owner = XKPStr(chat, @"ownerUserId", 128);
     if ([chat isKindOfClass:NSClassFromString(@"XYPMMessageChatModel")] &&
-        [[XKPUserID(chat) stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet()] isEqualToString:userID] &&
+        [[XKPUserID(chat) stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] isEqualToString:userID] &&
         (!owner.length || [owner isEqualToString:account])) {
         id wrapper = XKPCall0(chat, @"asUserModel");
         if ([self daq_chatValid:wrapper userID:userID]) return wrapper;
@@ -624,7 +631,7 @@ static void XKPSetDataModel(id self, SEL selector, id model) {
     // 来源2：XYPMUserDataManager.userWithId: -> 构造 XYPMMessageChatUserModel
     id nativeUser = XKPCall1((id)NSClassFromString(@"XYPMUserDataManager"), @"userWithId:", userID);
     if ([nativeUser isKindOfClass:NSClassFromString(@"XYPMMessageUserModel")] &&
-        [[XKPUserID(nativeUser) stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet()] isEqualToString:userID]) {
+        [[XKPUserID(nativeUser) stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] isEqualToString:userID]) {
         Class cls = NSClassFromString(@"XYPMMessageChatUserModel");
         id allocated = cls ? [cls alloc] : nil;
         id wrapper = XKPCall1(allocated, @"initWithUserModel:", nativeUser);
@@ -639,7 +646,7 @@ static void XKPSetDataModel(id self, SEL selector, id model) {
 - (id)daq_buildChatFromUser:(id)user userID:(NSString *)userID account:(NSString *)account {
     if (![user isKindOfClass:NSClassFromString(@"XYPMMessageUserModel")]) return nil;
     NSString *nativeID = XKPStr(user, @"user_id", 128) ?: XKPStr(user, @"userId", 128);
-    if (![[nativeID stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet()] isEqualToString:userID]) return nil;
+    if (![[nativeID stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] isEqualToString:userID]) return nil;
 
     Class cls = NSClassFromString(@"XYPMMessageChatModel");
     id allocated = cls ? [cls alloc] : nil;
@@ -648,10 +655,8 @@ static void XKPSetDataModel(id self, SEL selector, id model) {
     Method setID = allocated ? class_getInstanceMethod(object_getClass(allocated), NSSelectorFromString(@"setChat_id:")) : NULL;
     Method setUpd = allocated ? class_getInstanceMethod(object_getClass(allocated), NSSelectorFromString(@"updateWithUserModel:")) : NULL;
     Method setOwner = allocated ? class_getInstanceMethod(object_getClass(allocated), NSSelectorFromString(@"setOwnerUserId:")) : NULL;
-    BOOL abiOK = initM && setID && setUpd && setOwner &&
-        strcmp(method_getTypeEncoding(setID), "v24@0:8@16") == 0 &&
-        strcmp(method_getTypeEncoding(setUpd), "v24@0:8@16") == 0 &&
-        strcmp(method_getTypeEncoding(setOwner), "v24@0:8@16") == 0;
+    BOOL abiOK = initM && XKPMethodABI(setID, "v24@0:8@16") &&
+        XKPMethodABI(setUpd, "v24@0:8@16") && XKPMethodABI(setOwner, "v24@0:8@16");
     if (!abiOK) {
         XKPLog(@"build-chat-abi-mismatch", @{@"userId":userID});
         return nil;
@@ -728,7 +733,7 @@ static void XKPSetDataModel(id self, SEL selector, id model) {
                         for (id u in list) {
                             if (![u isKindOfClass:NSClassFromString(@"XYPMMessageUserModel")]) continue;
                             NSString *uid = XKPStr(u, @"userId", 128) ?: XKPStr(u, @"user_id", 128);
-                            if (![[uid stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet()] isEqualToString:userID]) continue;
+                            if (![[uid stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] isEqualToString:userID]) continue;
                             matched += 1;
                             fresh = [self daq_buildChatFromUser:u userID:userID account:accountID];
                             if (fresh) break;
