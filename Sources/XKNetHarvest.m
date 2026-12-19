@@ -165,8 +165,11 @@ static BOOL NHHook(Class cls, NSString *name, const char *encoding, IMP wrapper)
         [rows addObject:@{@"userID":userID, @"commentID":commentID,
                           @"noteID":noteID ?: @"", @"nickname":nick}];
     }
+    NSDictionary *sample = rows.firstObject ?: @{};
     [XKProspect harvestLog:@"hv-parsed" detail:@{@"path":path,
-        @"rawCount":@(comments.count), @"validCount":@(rows.count)}];
+        @"rawCount":@(comments.count), @"validCount":@(rows.count),
+        @"sampleUid":sample[@"userID"] ?: @"", @"sampleCid":sample[@"commentID"] ?: @"",
+        @"sampleNick":sample[@"nickname"] ?: @""}];
     strong.commentsFound += rows.count;
     [[XKProspect shared] ingestNetworkComments:rows.copy noteID:nil];
 }

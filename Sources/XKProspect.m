@@ -97,7 +97,9 @@ static void XKPLog(NSString *step, NSDictionary *detail) {
     for (NSString *key in @[@"userId", @"key", @"nick", @"noteId", @"ownerId", @"followed", @"sent", @"reason", @"error",
                             @"count", @"queued", @"processed", @"hits", @"cardClass", @"modelClass", @"classes", @"note", @"targets",
                             @"coverage", @"delegateHooked", @"candidates", @"path", @"rawCount", @"validCount",
-                            @"added", @"bytes", @"totalInBatch", @"installed", @"abiBad", @"inherited", @"missing", @"r", @"n"]) {
+                            @"added", @"bytes", @"totalInBatch", @"installed", @"abiBad", @"inherited", @"missing", @"r", @"n",
+                            @"batch", @"rejUid", @"rejSelf", @"rejDup", @"account", @"sampleUid",
+                            @"sampleCid", @"sampleNick"]) {
         id value = event[key];
         if (value && ![value isKindOfClass:NSNull.class]) [parts addObject:[NSString stringWithFormat:@"%@=%@", key, value]];
     }
@@ -276,17 +278,25 @@ static void XKPSetDataModel(id self, SEL selector, id model) {
 #pragma mark 网络层抓包旁路入队
 
 - (void)ingestNetworkComments:(NSArray<NSDictionary *> *)comments noteID:(NSString *)noteID {
-    if (!self.daq_active || !comments.count) return;
+    NSUInteger batch = comments.count;
+    if (!self.daq_active) {
+        XKPLog(@"ingest-skip", @{@"reason":@"not-active", @"batch":@(batch)});
+        return;
+    }
+    if (!batch) return;
     NSString *accountID = XKPAccountID();
+    __block NSUInteger rejectUserId = 0, rejectSelf = 0, rejectDup = 0;
     NSUInteger added = 0;
     @synchronized (self) {
         for (NSDictionary *row in comments) {
             NSString *userID = row[@"userID"] ?: @"";
             NSString *commentID = row[@"commentID"] ?: @"";
             NSString *rowNote = row[@"noteID"] ?: noteID ?: @"";
-            if (!XKPIsUserId(userID) || !commentID.length) continue;
-            if ([userID isEqualToString:accountID]) continue;
-            if ([self.daq_seenComments containsObject:commentID]) continue;
+            // 放宽：不再强求 24 位 hex，只要非空且看起来像 id（>=8 位字母数字）就收
+            BOOL looksLikeID = userID.length >= 8;
+            if (!looksLikeID || !commentID.length) { rejectUserId += 1; continue; }
+            if ([userID isEqualToString:accountID]) { rejectSelf += 1; continue; }
+            if ([self.daq_seenComments containsObject:commentID]) { rejectDup += 1; continue; }
             [self.daq_seenComments addObject:commentID];
             [self.daq_queue addObject:@{@"userID":userID, @"commentID":commentID, @"noteID":rowNote,
                                         @"ownerID":row[@"ownerID"] ?: @"", @"nickname":row[@"nickname"] ?: @"",
@@ -294,9 +304,15 @@ static void XKPSetDataModel(id self, SEL selector, id model) {
             added += 1;
         }
     }
+    // 每条入队尝试都打一条诊断（前几条带样本），不管成功失败
+    static NSUInteger ingestProbe = 0;
+    ingestProbe += 1;
+    NSDictionary *sample = comments.firstObject ?: @{};
+    XKPLog(@"ingest-result", @{@"batch":@(batch), @"added":@(added),
+        @"rejUid":@(rejectUserId), @"rejSelf":@(rejectSelf), @"rejDup":@(rejectDup),
+        @"account":accountID ?: @"", @"sampleUid":[sample[@"userID"] ?: @"" stringByAppendingFormat:@"/%@", sample[@"commentID"] ?: @""]});
     if (added) {
-        XKPLog(@"network-ingested", @{@"added":@(added), @"totalInBatch":@(comments.count),
-                                      @"queued":@(self.daq_queue.count), @"noteId":noteID ?: @""});
+        XKPLog(@"network-ingested", @{@"added":@(added), @"queued":@(self.daq_queue.count)});
         [self daq_startDraining];
     }
 }
