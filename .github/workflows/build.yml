@@ -3,13 +3,11 @@ name: Build XHSKit
 on:
   push:
     branches: [ main, master ]
-  pull_request:
   workflow_dispatch:
 
 jobs:
   build:
-    runs-on: macos-latest
-
+    runs-on: macos-14   # 明确指定 macos-14，避免 latest 变动带来的不确定性
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -20,24 +18,20 @@ jobs:
         run: |
           brew install ldid xz dpkg
           export THEOS=$HOME/theos
-          if [ ! -d "$THEOS" ]; then
-            git clone --recursive https://github.com/theos/theos.git "$THEOS"
-          fi
-          if [ ! -d "$THEOS/sdks" ]; then
-            git clone --depth 1 https://github.com/theos/sdks.git "$THEOS/sdks"
-          fi
+          git clone --recursive https://github.com/theos/theos.git "$THEOS"
           echo "THEOS=$THEOS" >> $GITHUB_ENV
           echo "$THEOS/bin" >> $GITHUB_PATH
+
+      - name: Install iOS SDK
+        run: |
+          $THEOS/bin/install-sdk iPhoneOS16.5
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build Dylib
         run: |
           make clean || true
-          make -j$(sysctl -n hw.ncpu) FINALPACKAGE=1
-
-      - name: Build Deb (optional)
-        continue-on-error: true
-        run: |
-          make package FINALPACKAGE=1
+          make FINALPACKAGE=1
 
       - name: Collect Output
         run: |
