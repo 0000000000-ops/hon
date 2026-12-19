@@ -1,0 +1,54 @@
+name: Build XHSKit
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup Theos
+        run: |
+          brew install ldid xz dpkg
+          export THEOS=$HOME/theos
+          if [ ! -d "$THEOS" ]; then
+            git clone --recursive https://github.com/theos/theos.git "$THEOS"
+          fi
+          if [ ! -d "$THEOS/sdks" ]; then
+            git clone --depth 1 https://github.com/theos/sdks.git "$THEOS/sdks"
+          fi
+          echo "THEOS=$THEOS" >> $GITHUB_ENV
+          echo "$THEOS/bin" >> $GITHUB_PATH
+
+      - name: Build Dylib
+        run: |
+          make clean || true
+          make -j$(sysctl -n hw.ncpu) FINALPACKAGE=1
+
+      - name: Build Deb (optional)
+        continue-on-error: true
+        run: |
+          make package FINALPACKAGE=1
+
+      - name: Collect Output
+        run: |
+          mkdir -p output
+          find .theos -name "*.dylib" -exec cp {} output/ \; || true
+          find packages -name "*.deb" -exec cp {} output/ \; || true
+          ls -la output
+
+      - name: Upload Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: XHSKit-Output
+          path: output/
+          if-no-files-found: warn

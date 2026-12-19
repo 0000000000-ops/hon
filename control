@@ -1,0 +1,9 @@
+Package: com.jiege.xhskit
+Name: XHSKit
+Version: 1.0.0
+Architecture: iphoneos-arm64
+Description: 杰哥定制的小红书插件
+Maintainer: 杰哥
+Author: 杰哥
+Section: Tweaks
+Depends: mobilesubstrate
