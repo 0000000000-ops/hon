@@ -1,48 +1,43 @@
-name: Build XHSKit
+# 云端编译 Theos 插件 —— 最简单可用版（推荐）
+# 依赖现成的 theos-action，它会自动装好 Theos + iOS SDK + 工具链。
+name: Build Theos Tweak
 
 on:
-  push:
-    branches: [ main, master ]
-  workflow_dispatch:
+  workflow_dispatch:          # 允许在网页上手动点“Run workflow”
+  push:                       # 每次 push 也自动编译一次
+    branches: [main, master]
 
 jobs:
   build:
-    runs-on: macos-14   # 明确指定 macos-14，避免 latest 变动带来的不确定性
+    # Linux  runner 免费额度充足、启动快；theos-action 同时支持 macos-latest
+    runs-on: ubuntu-latest
+
     steps:
-      - name: Checkout code
+      - name: 1. 拉取源码
         uses: actions/checkout@v4
-        with:
-          submodules: recursive
 
-      - name: Setup Theos
+      - name: 2. 安装 Theos 环境
+        uses: Randomblock1/theos-action@v1
+        # 默认参数即可：自动 clone theos/theos 与 theos/sdks（含 iPhoneOS16.5.sdk）
+
+      - name: 3. 编译并打包
         run: |
-          brew install ldid xz dpkg
-          export THEOS=$HOME/theos
-          git clone --recursive https://github.com/theos/theos.git "$THEOS"
-          echo "THEOS=$THEOS" >> $GITHUB_ENV
-          echo "$THEOS/bin" >> $GITHUB_PATH
+          rm -f packages/*.deb
+          make package FINALPACKAGE=1
 
-      - name: Install iOS SDK
+      - name: 4. 汇总产物（.deb + 裸 .dylib）
         run: |
-          $THEOS/bin/install-sdk iPhoneOS16.5
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          mkdir -p artifacts
+          cp packages/*.deb artifacts/ 2>/dev/null || true
+          find .theos -name 'XHSCommentAssistant.dylib' -type f -exec cp {} artifacts/ \; 2>/dev/null || true
+          echo "==== 产物清单 ===="
+          ls -lh artifacts/
+          echo "==== 校验 dylib 架构 ===="
+          for f in artifacts/*.dylib; do file "$f"; done
 
-      - name: Build Dylib
-        run: |
-          make clean || true
-          make FINALPACKAGE=1
-
-      - name: Collect Output
-        run: |
-          mkdir -p output
-          find .theos -name "*.dylib" -exec cp {} output/ \; || true
-          find packages -name "*.deb" -exec cp {} output/ \; || true
-          ls -la output
-
-      - name: Upload Artifacts
+      - name: 5. 上传 Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: XHSKit-Output
-          path: output/
-          if-no-files-found: warn
+          name: XHS-Tweak-build
+          path: artifacts/*
+          if-no-files-found: error
