@@ -95,7 +95,9 @@ static void XKPLog(NSString *step, NSDictionary *detail) {
     // 给面板展示的一行短文本：只挑关键字段，避免把整包日志塞进 UI
     NSMutableArray<NSString *> *parts = [NSMutableArray array];
     for (NSString *key in @[@"userId", @"key", @"nick", @"noteId", @"ownerId", @"followed", @"sent", @"reason", @"error",
-                            @"count", @"queued", @"processed", @"hits", @"cardClass", @"modelClass", @"classes", @"note", @"targets"]) {
+                            @"count", @"queued", @"processed", @"hits", @"cardClass", @"modelClass", @"classes", @"note", @"targets",
+                            @"coverage", @"delegateHooked", @"candidates", @"path", @"rawCount", @"validCount",
+                            @"added", @"bytes", @"totalInBatch", @"installed", @"abiBad", @"inherited", @"missing", @"r", @"n"]) {
         id value = event[key];
         if (value && ![value isKindOfClass:NSNull.class]) [parts addObject:[NSString stringWithFormat:@"%@=%@", key, value]];
     }
