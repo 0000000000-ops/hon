@@ -2,6 +2,7 @@
 #import "XKCommon.h"
 #import "XKQuickSheet.h"
 #import "XKBlockSheet.h"
+#import "XKProspectSheet.h"
 #import "XKProbe.h"
 #import "XCAUI.h"
 
@@ -87,7 +88,7 @@
     [self.ball addGestureRecognizer:hide];
     [root.view addSubview:self.ball];
 
-    NSArray *titles = @[@"快捷", @"自动", @"拉黑", @"刷新", @"删除"];
+    NSArray *titles = @[@"快捷", @"自动", @"拉黑", @"引流", @"刷新", @"删除"];
     self.menu = [[UIView alloc] initWithFrame:CGRectZero];
     for (NSUInteger i = 0; i < titles.count; i++) {
         UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -211,10 +212,16 @@
                 [[[XKBlockSheet alloc] init] show];
             });
             break;
-        case 3:   // 刷新
+        case 3:   // 引流：抓目标博主评论区 -> 关注 -> 私信
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                XKProspectSheet *sheet = [[XKProspectSheet alloc] init];
+                [sheet show];
+            });
+            break;
+        case 4:   // 刷新
             [self refreshMessageList];
             break;
-        case 4:   // 删除：点了立刻弹确认框
+        case 5:   // 删除：点了立刻弹确认框
             [self confirmDeleteAll];
             break;
         default:

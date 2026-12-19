@@ -76,11 +76,25 @@ static NSString *XKPRead(NSString *name) {
     return [NSString stringWithContentsOfFile:XKPProspectPath(name) encoding:NSUTF8StringEncoding error:nil] ?: @"";
 }
 
+/// UI 面板进度回调（纯追加，不改原有日志落盘逻辑）
+static void (^gXKPProgressLine)(NSString *line) = nil;
+
 static void XKPLog(NSString *step, NSDictionary *detail) {
     NSMutableDictionary *event = [detail mutableCopy] ?: [NSMutableDictionary dictionary];
     event[@"tag"] = @"prospect";
     event[@"step"] = step;
     XKLogEvent(event);
+
+    // 给面板展示的一行短文本：只挑关键字段，避免把整包日志塞进 UI
+    void (^callback)(NSString *) = gXKPProgressLine;
+    if (!callback) return;
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    for (NSString *key in @[@"userId", @"key", @"nick", @"noteId", @"ownerId", @"followed", @"sent", @"reason", @"error", @"count", @"queued", @"processed"]) {
+        id value = event[key];
+        if (value && ![value isKindOfClass:NSNull.class]) [parts addObject:[NSString stringWithFormat:@"%@=%@", key, value]];
+    }
+    NSString *line = [NSString stringWithFormat:@"[%@] %@", step, [parts componentsJoinedByString:@" "]];
+    dispatch_async(dispatch_get_main_queue(), ^{ callback(line); });
 }
 
 @interface XKProspect ()
@@ -172,9 +186,51 @@ static void XKPSetDataModel(id self, SEL selector, id model) {
     dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf daq_installHook]; });
 }
 
+#pragma mark UI 面板启动
+
+- (void)startWithTargets:(NSArray<NSString *> *)targets
+                 message:(NSString *)message
+                   limit:(NSUInteger)limit
+                   pause:(NSTimeInterval)pause
+                   armed:(BOOL)armed {
+    // 先停掉上一轮，避免两条 drain 链并存
+    [self stop];
+
+    // 用内存参数覆盖配置文件的那套读取；不写任何文件，不改现有启动逻辑
+    self.daq_arm = armed;
+    self.daq_message = message.length ? message : nil;
+    if (limit > 0) self.daq_limit = MIN(limit, 200);
+    if (pause >= 2.0) self.daq_pause = MIN(pause, 300.0);
+
+    @synchronized (self) {
+        [self.daq_targetKeys removeAllObjects];
+        [self.daq_targets removeAllObjects];
+        [self.daq_seenComments removeAllObjects];
+        [self.daq_queue removeAllObjects];
+        self.daq_processed = 0;
+        [self.daq_targetKeys addObjectsFromArray:targets ?: @[]];
+    }
+
+    self.daq_active = YES;
+    XKPLog(@"start", @{@"armed":@(armed), @"limit":@(self.daq_limit), @"pause":@(self.daq_pause),
+                       @"messageSet":@(message.length > 0), @"targets":@(targets.count),
+                       @"source":@"ui-sheet"});
+
+    __weak XKProspect *weakSelf = self;
+    dispatch_async(self.daq_workQueue, ^{
+        [weakSelf daq_resolveTargets];
+        [weakSelf daq_startDraining];
+    });
+    dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf daq_installHook]; });
+}
+
 - (void)stop {
     self.daq_active = NO;
     XKPLog(@"stopped", @{@"processed":@(self.daq_processed), @"queued":@(self.daq_queue.count)});
+}
+
+- (void)setProgressLineCallback:(void (^)(NSString *))callback {
+    gXKPProgressLine = [callback copy];
 }
 
 - (void)addTargets:(NSArray<NSString *> *)targets {
@@ -312,11 +368,12 @@ static void XKPSetDataModel(id self, SEL selector, id model) {
             NSString *userID = item[@"userID"];
             if (!self.daq_arm) {
                 XKPLog(@"dry-run", @{@"userId":userID, @"noteId":item[@"noteID"] ?: @"",
-                                     @"hint":@"确认无误后创建 Documents/XHSKit/prospect.arm 再启动"});
+                                     @"hint":@"确认无误后打开面板的真发开关再启动"});
             } else {
+                // 关注与私信是两个独立动作：关注失败（已是粉丝/接口报错）也照常尝试发私信
                 BOOL followed = [self daq_follow:userID];
                 BOOL sent = NO;
-                if (followed && self.daq_message.length) sent = [self daq_sendText:self.daq_message toUserID:userID];
+                if (self.daq_message.length) sent = [self daq_sendText:self.daq_message toUserID:userID];
                 XKPLog(@"item-done", @{@"userId":userID, @"followed":@(followed), @"sent":@(sent),
                                        @"messageSet":@(self.daq_message.length > 0)});
             }

@@ -30,6 +30,17 @@ NS_ASSUME_NONNULL_BEGIN
 /// 手动把一批红书号加入目标（外部可调用，非必需）。
 - (void)addTargets:(NSArray<NSString *> *)targets;
 
+/// 由 UI 面板直接启动一轮任务（无需写配置文件，参数即时生效）。
+/// armed=NO 只做 dry-run（仅记日志）；YES 才真正关注+私信。
+- (void)startWithTargets:(NSArray<NSString *> *)targets
+                 message:(nullable NSString *)message
+                   limit:(NSUInteger)limit
+                   pause:(NSTimeInterval)pause
+                   armed:(BOOL)armed;
+
+/// 设置面板进度回调（每行一条短文本，已在主线程）。传 nil 取消。
+- (void)setProgressLineCallback:(nullable void (^)(NSString *line))callback;
+
 @end
 
 NS_ASSUME_NONNULL_END
