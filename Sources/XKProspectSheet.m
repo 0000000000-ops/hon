@@ -58,6 +58,7 @@ static NSArray<NSString *> *XKPParseTargets(NSString *text) {
 @property(nonatomic, strong) UILabel *armLabel;
 @property(nonatomic, strong) UIButton *startButton;
 @property(nonatomic, strong) UIButton *stopButton;
+@property(nonatomic, strong) UIButton *exportButton;
 @property(nonatomic, strong) UITextView *output;
 @property(nonatomic) BOOL running;
 @end
@@ -142,6 +143,10 @@ static NSArray<NSString *> *XKPParseTargets(NSString *text) {
     [self.stopButton addTarget:self action:@selector(stopTapped) forControlEvents:UIControlEventTouchUpInside];
     self.stopButton.hidden = YES;
     [self.contentView addSubview:self.stopButton];
+
+    self.exportButton = [self buttonWithTitle:@"导出日志" color:[UIColor colorWithWhite:0.20 alpha:1]];
+    [self.exportButton addTarget:self action:@selector(exportTapped) forControlEvents:UIControlEventTouchUpInside];
+    [self.contentView addSubview:self.exportButton];
 
     self.output = [[UITextView alloc] initWithFrame:CGRectZero];
     self.output.backgroundColor = [UIColor colorWithWhite:1 alpha:0.04];
@@ -254,7 +259,11 @@ static NSArray<NSString *> *XKPParseTargets(NSString *text) {
     } else {
         self.startButton.frame = CGRectMake(pad, y, cw, 38);
     }
-    y += 46;
+    y += 42;
+
+    // 导出日志：右上角小按钮，跟状态输出同一区上方
+    self.exportButton.frame = CGRectMake(pad + cw - 92, y, 92, 28);
+    y += 32;
 
     self.output.frame = CGRectMake(pad, y, cw, MAX(40, h - y - 4));
 }
@@ -327,6 +336,51 @@ static NSArray<NSString *> *XKPParseTargets(NSString *text) {
     NSString *old = self.output.text ?: @"";
     self.output.text = [old stringByAppendingFormat:@"\n%@", line];
     [self.output scrollRangeToVisible:NSMakeRange(self.output.text.length, 0)];
+}
+
+#pragma mark - 导出日志
+
+- (void)exportTapped {
+    // 优先导出完整 events.jsonl（含 tag=prospect 和 tag=harvest 的所有事件）
+    NSString *dir = [XKDocumentsDir() stringByAppendingPathComponent:@"XHSKit"];
+    NSString *eventsPath = [dir stringByAppendingPathComponent:@"events.jsonl"];
+    NSMutableString *content = [NSMutableString string];
+
+    // 头部摘要：当前配置 + 面板缓冲的短日志
+    NSDictionary *diag = [[XKProspect shared] diagnostics];
+    [content appendFormat:@"=== XHSKit 引流日志导出 %@ ===\n", [NSDate date]];
+    [content appendFormat:@"配置: %@\n\n", diag];
+    [content appendFormat:@"--- 面板日志 ---\n%@\n\n", [self.output.text ?: @"" stringByAppendingString:@"\n"]];
+
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if ([fm fileExistsAtPath:eventsPath]) {
+        NSString *full = [NSString stringWithContentsOfFile:eventsPath encoding:NSUTF8StringEncoding error:nil] ?: @"";
+        // 只保留 prospect / harvest 相关行，避免塞进无关的自动化日志
+        NSMutableArray *wanted = [NSMutableArray array];
+        for (NSString *line in [full componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
+            if ([line containsString:@"\"tag\":\"prospect\""] || [line containsString:@"\"tag\":\"harvest\""]) {
+                [wanted addObject:line];
+            }
+        }
+        [content appendFormat:@"--- events.jsonl (prospect/harvest 共 %lu 条) ---\n", (unsigned long)wanted.count];
+        [content appendFormat:@"%@\n", [wanted componentsJoinedByString:@"\n"]];
+    } else {
+        [content appendString:@"--- events.jsonl 不存在 ---\n"];
+    }
+
+    NSDateFormatter *fmt = [NSDateFormatter new];
+    fmt.dateFormat = @"yyyyMMdd_HHmmss";
+    NSString *stamp = [fmt stringFromDate:[NSDate date]] ?: @"export";
+    NSString *fileName = [NSString stringWithFormat:@"XHSKit_引流日志_%@.txt", stamp];
+    NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:fileName];
+    [content writeToFile:tmp atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    NSURL *url = [NSURL fileURLWithPath:tmp];
+
+    UIActivityViewController *vc = [[UIActivityViewController alloc] initWithActivityItems:@[url] applicationActivities:nil];
+    if ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPad) {
+        vc.popoverPresentationController.sourceView = self.exportButton;
+    }
+    [self presentViewController:vc animated:YES completion:nil];
 }
 
 @end
