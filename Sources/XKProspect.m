@@ -2,6 +2,7 @@
 #import "XKCommon.h"
 #import "XKBlock.h"
 #import "XCANativeActions.h"
+#import "XCANativeChatPreparationV36.h"
 #import "XKNetHarvest.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -562,35 +563,42 @@ static void XKPSetDataModel(id self, SEL selector, id model) {
     return confirmed;
 }
 
-/// 复用 XCANativeActions：先准备原生 chatUserModel，再发文字。
-/// 该接口要求 App 前台且账号未切换，后台运行时会明确失败并记日志。
+/// 用项目验证过的 XCANativeChatPreparationV36 准备会话（fetchUserInfoWithUserIds:completionBlock:），
+/// 比 XCANativeActions 的盲目轮询可靠，能主动把用户拉进原生缓存。
 - (BOOL)daq_sendText:(NSString *)text toUserID:(NSString *)userID {
     NSString *accountID = XKPAccountID();
     if (!accountID.length) return NO;
-    if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
-        XKPLog(@"send-skipped-background", @{@"userId":userID});
-        return NO;
-    }
+
     dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
     __block BOOL sent = NO;
-    // XCANativeActions.actionGuardForAccount 要求主线程 + 前台，
-    // 因此发起必须切回主线程；completion 也在主线程，后台队列只负责等待。
+    __block NSString *failureReason = @"";
+    __weak XKProspect *weakSelf = self;
+
+    // contextValidator：账号没变、任务还活着
+    BOOL (^validator)(void) = ^{
+        XKProspect *strong = weakSelf;
+        return strong != nil && strong.daq_active && [XKPAccountID() isEqualToString:accountID];
+    };
+
     dispatch_async(dispatch_get_main_queue(), ^{
-        [[XCANativeActions shared] prepareChatForUserID:userID accountID:accountID
-            completion:^(id chatUserModel, NSError *error) {
-                if (!chatUserModel) {
-                    XKPLog(@"chat-prepare-failed", @{@"userId":userID, @"error":error.localizedDescription ?: @"unknown"});
+        [[XCANativeChatPreparationV36 shared] prepareUserID:userID accountID:accountID
+            contextValidator:validator
+            completion:^(id chat, NSDictionary *evidence, NSError *error) {
+                if (!chat) {
+                    failureReason = error.localizedDescription ?: (evidence[@"reason"] ?: @"chat-prepare-failed");
+                    XKPLog(@"chat-prepare-failed", @{@"userId":userID, @"error":failureReason});
                     dispatch_semaphore_signal(semaphore);
                     return;
                 }
                 NSError *sendError = nil;
-                id message = [[XCANativeActions shared] sendText:text chat:chatUserModel error:&sendError];
+                id message = [[XCANativeActions shared] sendText:text chat:chat error:&sendError];
                 sent = message != nil && !sendError;
                 if (!sent) XKPLog(@"send-failed", @{@"userId":userID, @"error":sendError.localizedDescription ?: @"nil-message"});
+                else XKPLog(@"send-ok", @{@"userId":userID});
                 dispatch_semaphore_signal(semaphore);
             }];
     });
-    long waited = dispatch_semaphore_wait(semaphore, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_SEC)));
+    long waited = dispatch_semaphore_wait(semaphore, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(18 * NSEC_PER_SEC)));
     if (waited != 0) XKPLog(@"send-timeout", @{@"userId":userID});
     return sent;
 }
