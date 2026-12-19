@@ -3,6 +3,7 @@
 #import "XKBlock.h"
 #import "XCANativeActions.h"
 #import "XKNetHarvest.h"
+#import "XKProfilePilot.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <ctype.h>
@@ -136,7 +137,7 @@ static void XKPLog(NSString *step, NSDictionary *detail) {
                             @"added", @"bytes", @"totalInBatch", @"installed", @"abiBad", @"inherited", @"missing", @"r", @"n",
                             @"batch", @"rejUid", @"rejSelf", @"rejDup", @"account", @"sampleUid",
                             @"sampleCid", @"sampleNick", @"stage", @"evReason", @"main", @"active", @"nowAccount",
-                            @"users", @"secondary", @"chatReady", @"matched"]) {
+                            @"users", @"secondary", @"chatReady", @"matched", @"argA", @"argB", @"argC", @"attempt"]) {
         id value = event[key];
         if (value && ![value isKindOfClass:NSNull.class]) [parts addObject:[NSString stringWithFormat:@"%@=%@", key, value]];
     }
@@ -677,87 +678,48 @@ static void XKPSetDataModel(id self, SEL selector, id model) {
     return nil;
 }
 
-/// 私信全流程（主线程发起 + 后台等结果）：
-/// 1) 优先用原生缓存里的 chat（宽松校验，支持 29 位 ID）
-/// 2) 缓存没有则用 fetchUserInfoWithUserIds:completionBlock: 主动拉用户，回调后重试
-/// 3) 直接调原生 sendTextMessageWithText:chatUserModel:，绕过 V36 的 24 位硬校验
+/// 私信：先试本地缓存快速路径（已聊过的人，秒发、不跳页面）；
+/// 缓存没有则走 XKProfilePilot 自动打开主页 -> 原生建会话 -> 发 -> 自动返回。
+/// 同步返回 BOOL，保持 daq_startDraining 调用方式不变。
 - (BOOL)daq_sendText:(NSString *)text toUserID:(NSString *)userID {
     NSString *accountID = XKPAccountID();
     if (!accountID.length || !userID.length) return NO;
 
+    // 快速路径：本地已有会话（聊过的人），主线程查一下即可，命中就不用跳页面
+    __block id cachedChat = nil;
+    if ([NSThread isMainThread]) {
+        cachedChat = [self daq_prepareChatLoose:userID account:accountID error:NULL];
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), ^{
+            cachedChat = [self daq_prepareChatLoose:userID account:accountID error:NULL];
+        });
+    }
+    if (cachedChat) {
+        NSError *sendError = nil;
+        id message = XKPSendText(text, cachedChat, &sendError);
+        BOOL ok = message != nil && !sendError;
+        XKPLog(ok ? @"send-ok" : @"send-failed", @{@"userId":userID,
+            @"error":sendError.localizedDescription ?: @"", @"source":@"cache"});
+        return ok;
+    }
+
+    // 慢速路径：陌生用户没有会话，走自动导航建会话（页面短暂跳一下）
+    XKPLog(@"send-via-pilot", @{@"userId":userID});
     dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
     __block BOOL sent = NO;
-
-    // 所有路径（缓存命中 / 拉取回调 / 异常 / 超时）都只通过 finish 收口一次。
-    // finish 必须在主线程调用：原生发送要求前台主线程。
-    __block BOOL finished = NO;
-    void (^finish)(id chat, NSString *reason) = ^(id chat, NSString *reason) {
-        if (finished) return;
-        finished = YES;
-        if (!chat) {
-            XKPLog(@"chat-prepare-failed", @{@"userId":userID, @"error":reason ?: @"no-chat",
-                @"main":@(NSThread.isMainThread), @"active":@(self.daq_active),
-                @"nowAccount":XKPAccountID() ?: @""});
-        } else {
-            NSError *sendError = nil;
-            id message = XKPSendText(text, chat, &sendError);
-            sent = message != nil && !sendError;
-            if (!sent) XKPLog(@"send-failed", @{@"userId":userID, @"error":sendError.localizedDescription ?: @"nil-message"});
-            else XKPLog(@"send-ok", @{@"userId":userID});
-        }
-        dispatch_semaphore_signal(semaphore);
-    };
-
-    dispatch_async(dispatch_get_main_queue(), ^{
-        id chat = [self daq_prepareChatLoose:userID account:accountID error:NULL];
-        if (chat) { finish(chat, nil); return; }
-
-        // 缓存没有 -> 用带回调的接口主动拉用户，回调里再查一次缓存
-        id network = XKPCall0((id)NSClassFromString(@"XYPMMessageNetworkManager"), @"sharedManager");
-        SEL sel = NSSelectorFromString(@"fetchUserInfoWithUserIds:completionBlock:");
-        Method m = network ? class_getInstanceMethod(object_getClass(network), sel) : NULL;
-        const char *enc = m ? method_getTypeEncoding(m) : NULL;
-        if (!enc || strcmp(enc, "v32@0:8@16@?24") != 0) {
-            XKPLog(@"fetch-user-abi-mismatch", @{@"userId":userID,
-                @"encoding":enc ? [NSString stringWithUTF8String:enc] : @"(nil)"});
-            finish(nil, @"fetch-user-abi-mismatch");
-            return;
-        }
-        void (^cb)(NSArray *, NSArray *, NSError *) = ^(NSArray *users, NSArray *secondary, NSError *error) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                // 先从缓存找；找不到就从拉到的 user model 直接构造
-                id fresh = [self daq_prepareChatLoose:userID account:accountID error:NULL];
-                NSUInteger matched = 0;
-                if (!fresh) {
-                    for (NSArray *list in @[users ?: @[], secondary ?: @[]]) {
-                        for (id u in list) {
-                            if (![u isKindOfClass:NSClassFromString(@"XYPMMessageUserModel")]) continue;
-                            NSString *uid = XKPStr(u, @"userId", 128) ?: XKPStr(u, @"user_id", 128);
-                            if (![[uid stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] isEqualToString:userID]) continue;
-                            matched += 1;
-                            fresh = [self daq_buildChatFromUser:u userID:userID account:accountID];
-                            if (fresh) break;
-                        }
-                        if (fresh) break;
-                    }
-                }
-                XKPLog(@"fetch-user-callback", @{@"userId":userID,
-                    @"users":@(users.count), @"secondary":@(secondary.count), @"matched":@(matched),
-                    @"error":error.localizedDescription ?: @"", @"chatReady":@(fresh != nil)});
-                if (fresh) finish(fresh, nil);
-                else finish(nil, error.localizedDescription ?: @"fetch-no-chat");
-            });
-        };
-        @try {
-            ((void (*)(id, SEL, id, id))objc_msgSend)(network, sel, @[userID], cb);
-        } @catch (NSException *exception) {
-            XKPLog(@"fetch-user-throw", @{@"userId":userID, @"error":exception.reason ?: @""});
-            finish(nil, @"fetch-user-throw");
-        }
-    });
-
-    long waited = dispatch_semaphore_wait(semaphore, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_SEC)));
-    if (waited != 0) XKPLog(@"send-timeout", @{@"userId":userID});
+    __block NSString *reason = @"";
+    [[XKProfilePilot shared] sendText:text toUserID:userID
+        completion:^(BOOL ok, NSString *why) {
+            sent = ok;
+            reason = why ?: @"";
+            dispatch_semaphore_signal(semaphore);
+        }];
+    long waited = dispatch_semaphore_wait(semaphore, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_SEC)));
+    if (waited != 0) {
+        XKPLog(@"send-pilot-timeout", @{@"userId":userID});
+        reason = @"pilot-timeout";
+    }
+    XKPLog(sent ? @"send-ok" : @"send-failed", @{@"userId":userID, @"reason":reason, @"source":@"pilot"});
     return sent;
 }
 
