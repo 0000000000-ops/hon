@@ -29,11 +29,11 @@ jobs:
         run: |
           mkdir -p artifacts
           cp packages/*.deb artifacts/ 2>/dev/null || true
-          find .theos -name 'XHSCommentAssistant.dylib' -type f -exec cp {} artifacts/ \; 2>/dev/null || true
+          find .theos -name 'XHSKit.dylib' -type f -exec cp {} artifacts/ \; 2>/dev/null || true
           echo "==== 产物清单 ===="
           ls -lh artifacts/
           echo "==== 校验 dylib 架构 ===="
-          for f in artifacts/*.dylib; do file "$f"; done
+          for f in artifacts/*.dylib; do [ -f "$f" ] && file "$f"; done
 
       - name: 5. 上传 Artifacts
         uses: actions/upload-artifact@v4
