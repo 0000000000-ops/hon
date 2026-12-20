@@ -1,6 +1,7 @@
 #import "XKProspectSheet.h"
 #import "XKProspect.h"
 #import "XKCommon.h"
+#import "XKAutoVisit.h"
 
 static NSString * const XKProspectDraftTargets = @"XKProspectDraftTargets";
 static NSString * const XKProspectDraftMessage = @"XKProspectDraftMessage";
@@ -59,6 +60,7 @@ static NSArray<NSString *> *XKPParseTargets(NSString *text) {
 @property(nonatomic, strong) UIButton *startButton;
 @property(nonatomic, strong) UIButton *stopButton;
 @property(nonatomic, strong) UIButton *exportButton;
+@property(nonatomic, strong) UIButton *autoVisitButton;
 @property(nonatomic, strong) UITextView *output;
 @property(nonatomic) BOOL running;
 @end
@@ -147,6 +149,10 @@ static NSArray<NSString *> *XKPParseTargets(NSString *text) {
     self.exportButton = [self buttonWithTitle:@"导出日志" color:[UIColor colorWithWhite:0.20 alpha:1]];
     [self.exportButton addTarget:self action:@selector(exportTapped) forControlEvents:UIControlEventTouchUpInside];
     [self.contentView addSubview:self.exportButton];
+
+    self.autoVisitButton = [self buttonWithTitle:@"自动访问评论区" color:[UIColor colorWithRed:0.20 green:0.55 blue:0.85 alpha:1]];
+    [self.autoVisitButton addTarget:self action:@selector(autoVisitTapped) forControlEvents:UIControlEventTouchUpInside];
+    [self.contentView addSubview:self.autoVisitButton];
 
     self.output = [[UITextView alloc] initWithFrame:CGRectZero];
     self.output.backgroundColor = [UIColor colorWithWhite:1 alpha:0.04];
@@ -261,9 +267,10 @@ static NSArray<NSString *> *XKPParseTargets(NSString *text) {
     }
     y += 42;
 
-    // 导出日志：右上角小按钮，跟状态输出同一区上方
-    self.exportButton.frame = CGRectMake(pad + cw - 92, y, 92, 28);
-    y += 32;
+    // 自动访问 + 导出日志：同一行两个按钮
+    self.autoVisitButton.frame = CGRectMake(pad, y, cw - 100, 30);
+    self.exportButton.frame = CGRectMake(pad + cw - 92, y, 92, 30);
+    y += 34;
 
     self.output.frame = CGRectMake(pad, y, cw, MAX(40, h - y - 4));
 }
@@ -325,10 +332,33 @@ static NSArray<NSString *> *XKPParseTargets(NSString *text) {
 
 - (void)stopTapped {
     [[XKProspect shared] stop];
+    [[XKAutoVisit shared] stop];
     self.running = NO;
     self.stopButton.hidden = YES;
     [self layoutInside];
     [self appendLine:@"[ui] 已点停止（已发出的不会撤销）"];
+}
+
+- (void)autoVisitTapped {
+    NSArray *targets = XKPParseTargets(self.targetInput.text);
+    if (!targets.count) {
+        [self toast:@"先填目标博主的红书号"];
+        return;
+    }
+    if ([[XKAutoVisit shared] running]) {
+        [self toast:@"自动访问已在运行"];
+        return;
+    }
+    // 把私信/关注参数也启动，这样抓到评论者后自动关注+私信
+    [self reallyStart:targets];
+    // 关掉面板，让自动导航能拿到正确的页面栈
+    [self dismissViewControllerAnimated:NO completion:nil];
+    __weak XKProspectSheet *weakSelf = self;
+    [[XKAutoVisit shared] startWithTargets:targets onProgress:^(NSString *line) {
+        // 进度写进 XKProspect 日志缓冲，面板重开可见
+        [XKProspect harvestLog:@"autovisit" detail:@{@"line":line ?: @""}];
+        [weakSelf appendLine:line];
+    }];
 }
 
 - (void)appendLine:(NSString *)line {
@@ -358,11 +388,12 @@ static NSArray<NSString *> *XKPParseTargets(NSString *text) {
         // 只保留 prospect / harvest 相关行，避免塞进无关的自动化日志
         NSMutableArray *wanted = [NSMutableArray array];
         for (NSString *line in [full componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
-            if ([line containsString:@"\"tag\":\"prospect\""] || [line containsString:@"\"tag\":\"harvest\""]) {
+            if ([line containsString:@"\"tag\":\"prospect\""] || [line containsString:@"\"tag\":\"harvest\""] ||
+                [line containsString:@"\"tag\":\"pilot\""]) {
                 [wanted addObject:line];
             }
         }
-        [content appendFormat:@"--- events.jsonl (prospect/harvest 共 %lu 条) ---\n", (unsigned long)wanted.count];
+        [content appendFormat:@"--- events.jsonl (prospect/harvest/pilot 共 %lu 条) ---\n", (unsigned long)wanted.count];
         [content appendFormat:@"%@\n", [wanted componentsJoinedByString:@"\n"]];
     } else {
         [content appendString:@"--- events.jsonl 不存在 ---\n"];

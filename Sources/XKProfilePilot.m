@@ -1,5 +1,6 @@
 #import "XKProfilePilot.h"
 #import "XKCommon.h"
+#import "XKProspect.h"
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -9,6 +10,12 @@
 static id XKPCall0(id object, NSString *name) {
     if (!object || ![object respondsToSelector:NSSelectorFromString(name)]) return nil;
     @try { return ((id (*)(id, SEL))objc_msgSend)(object, NSSelectorFromString(name)); }
+    @catch (__unused NSException *exception) { return nil; }
+}
+
+static id XKPCall1(id object, NSString *name, id arg) {
+    if (!object || ![object respondsToSelector:NSSelectorFromString(name)]) return nil;
+    @try { return ((id (*)(id, SEL, id))objc_msgSend)(object, NSSelectorFromString(name), arg); }
     @catch (__unused NSException *exception) { return nil; }
 }
 
@@ -45,6 +52,9 @@ static void XKPLogPilot(NSString *step, NSDictionary *detail) {
     event[@"tag"] = @"pilot";
     event[@"step"] = step;
     XKLogEvent(event);
+    // 镜像一条 tag=prospect，让面板实时显示 + 导出可见（导出只挑 prospect/harvest/pilot）
+    NSMutableDictionary *mirror = [detail mutableCopy] ?: [NSMutableDictionary dictionary];
+    [XKProspect harvestLog:[NSString stringWithFormat:@"pilot-%@", step] detail:mirror];
 }
 
 #pragma mark - XKProfilePilot
@@ -63,6 +73,7 @@ static void XKPLogPilot(NSString *step, NSDictionary *detail) {
 // 前置声明：block 内先于定义调用
 - (void)waitProfileThenChat;
 - (void)waitChatThenSend;
+- (BOOL)tryQuickSendFromProfile:(UIViewController *)profile;
 @end
 
 @implementation XKProfilePilot
@@ -173,20 +184,94 @@ static void XKPLogPilot(NSString *step, NSDictionary *detail) {
     });
 }
 
+/// 从主页 user model / 原生缓存构造会话并发送。成功返回 YES（内部已 finish）。
+/// 主页一打开，App 通常已把这个用户加载进 userWithId: 缓存，这里直接复用。
+- (BOOL)tryQuickSendFromProfile:(UIViewController *)profile {
+    if (self.finishedFlag) return NO;
+
+    // 候选 user model：主页的 user/userInfo 属性 + 原生缓存 userWithId:
+    NSMutableArray *candidates = [NSMutableArray array];
+    for (NSString *key in @[@"user", @"userInfo", @"userModel"]) {
+        id u = XKPCall0(profile, key);
+        if (u) [candidates addObject:u];
+    }
+    id cached = XKPCall1((id)NSClassFromString(@"XYPMUserDataManager"), @"userWithId:", self.targetUserID);
+    if (cached) [candidates addObject:cached];
+
+    id nativeUser = nil;
+    for (id u in candidates) {
+        if ([u isKindOfClass:NSClassFromString(@"XYPMMessageUserModel")]) {
+            NSString *uid = XKPUserID(u);
+            if ([[uid stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] isEqualToString:self.targetUserID]) {
+                nativeUser = u;
+                break;
+            }
+        }
+    }
+    if (!nativeUser) {
+        XKPLogPilot(@"quick-no-user", @{@"userId":self.targetUserID ?: @"", @"candidates":@(candidates.count)});
+        return NO;
+    }
+
+    // 用 V36 已验证的 ABI 构造 XYPMMessageChatModel -> asUserModel
+    Class chatCls = NSClassFromString(@"XYPMMessageChatModel");
+    if (!XKPMethodABI(chatCls, @"setChat_id:", "v24@0:8@16") ||
+        !XKPMethodABI(chatCls, @"updateWithUserModel:", "v24@0:8@16") ||
+        !XKPMethodABI(chatCls, @"setOwnerUserId:", "v24@0:8@16")) {
+        XKPLogPilot(@"quick-abi-mismatch", @{@"userId":self.targetUserID ?: @""});
+        return NO;
+    }
+    NSString *accountID = XKPString(XKPCall0(XKPCall0((id)NSClassFromString(@"XYSessionManager"), @"sharedManager"), @"user"), @"userId", 128);
+    id chat = nil;
+    @try {
+        chat = [[chatCls alloc] init];
+        ((void (*)(id, SEL, id))objc_msgSend)(chat, NSSelectorFromString(@"setChat_id:"), self.targetUserID);
+        ((void (*)(id, SEL, id))objc_msgSend)(chat, NSSelectorFromString(@"updateWithUserModel:"), nativeUser);
+        ((void (*)(id, SEL, id))objc_msgSend)(chat, NSSelectorFromString(@"setOwnerUserId:"), accountID ?: @"");
+    } @catch (NSException *exception) {
+        XKPLogPilot(@"quick-build-throw", @{@"error":exception.reason ?: @""});
+        return NO;
+    }
+    id chatUserModel = XKPCall0(chat, @"asUserModel");
+    NSString *receiver = XKPUserID(chatUserModel);
+    if (![[receiver stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] isEqualToString:self.targetUserID]) {
+        XKPLogPilot(@"quick-chat-mismatch", @{@"userId":self.targetUserID ?: @"", @"receiver":receiver ?: @""});
+        return NO;
+    }
+
+    // 直接发
+    id sender = XKPCall0((id)NSClassFromString(@"XYPMMessageSendManager"), @"sharedManager");
+    if (!XKPMethodABI(NSClassFromString(@"XYPMMessageSendManager"), @"sendTextMessageWithText:chatUserModel:", "@32@0:8@16@24")) return NO;
+    id message = nil;
+    @try {
+        message = ((id (*)(id, SEL, id, id))objc_msgSend)(sender, NSSelectorFromString(@"sendTextMessageWithText:chatUserModel:"), self.text, chatUserModel);
+    } @catch (NSException *exception) {
+        XKPLogPilot(@"quick-send-throw", @{@"error":exception.reason ?: @""});
+        return NO;
+    }
+    BOOL sent = message != nil;
+    XKPLogPilot(@"quick-send-result", @{@"userId":self.targetUserID ?: @"", @"sent":@(sent)});
+    [self finishWithSent:sent reason:sent ? @"sent-quick" : @"quick-send-nil"];
+    return YES;
+}
+
 /// 等主页可见且 userId 匹配，然后调 personalChatBtnClicked 让 App 原生进入聊天页。
 - (void)waitProfileThenChat {
     if (self.finishedFlag) return;
     UIViewController *top = XKTopViewController();
     Class profileCls = NSClassFromString(@"XYPFProfileViewController");
     NSString *topID = XKPUserID(top);
-    BOOL profileReady = [top isKindOfClass:profileCls] &&
-        [[topID stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] isEqualToString:self.targetUserID];
+    // 放宽：只要 top 是主页类就认为已进入。不强制 userId 匹配——
+    // 主页 VC 的 userId 属性在 29 位新 ID / 不同加载时机下可能读不出来，
+    // 但我们自己 push 的就是目标用户主页，类匹配即可信。
+    BOOL profileReady = [top isKindOfClass:profileCls];
 
     if (!profileReady) {
         self.profileAttempts += 1;
         XKPLogPilot(@"profile-wait", @{@"attempt":@(self.profileAttempts),
-            @"top":NSStringFromClass([top class]) ?: @"?", @"topId":topID ?: @""});
-        if (self.profileAttempts >= 6) {
+            @"top":NSStringFromClass([top class]) ?: @"?", @"topId":topID ?: @"",
+            @"profileClass":NSStringFromClass(profileCls) ?: @"nil"});
+        if (self.profileAttempts >= 8) {
             [self finishWithSent:NO reason:@"profile-not-ready"];
             return;
         }
@@ -197,7 +282,10 @@ static void XKPLogPilot(NSString *step, NSDictionary *detail) {
         return;
     }
 
-    // 主页已就绪，调「发消息」按钮（App 原生建会话 + 进入聊天页）
+    // 主页已就绪：先尝试直接从主页 user model / 原生缓存构造会话发送（无需跳聊天页）
+    if ([self tryQuickSendFromProfile:top]) return;
+
+    // 上面没成功，调「发消息」按钮（App 原生建会话 + 进入聊天页）
     if (!XKPMethodABI(profileCls, @"personalChatBtnClicked", "v16@0:8")) {
         [self finishWithSent:NO reason:@"chat-button-abi-mismatch"];
         return;

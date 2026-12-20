@@ -77,6 +77,9 @@ static NSString *NHString(id obj, NSArray<NSString *> *keys) {
 @property(nonatomic) NSUInteger responsesSeen;
 @property(nonatomic) NSUInteger commentResponses;
 @property(nonatomic) NSUInteger commentsFound;
+/// 最近一次抓到的评论请求模板（完整 URL + 关键 header），供后台 headless 复用
+@property(nonatomic, strong) NSDictionary *commentRequestTemplate;
+- (void)recordCommentRequest:(NSURLRequest *)request;
 @end
 
 @implementation XKNetHarvest
@@ -123,6 +126,25 @@ static BOOL NHHook(Class cls, NSString *name, const char *encoding, IMP wrapper)
         gNHCoverage[key] = @"installed";
         return YES;
     }
+}
+
+/// 记录评论请求模板：完整 query 参数 + 签名 header 的 key 列表。
+/// 供后台 headless 复用（改 note_id 重新发），这是"不跳页主动抓评论"的基础。
+- (void)recordCommentRequest:(NSURLRequest *)request {
+    NSURL *url = request.URL;
+    if (!url || !NHIsCommentPath(url.path)) return;
+    NSMutableDictionary *query = [NSMutableDictionary dictionary];
+    for (NSURLQueryItem *item in [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO].queryItems ?: @[]) {
+        if (item.name.length) query[item.name] = item.value ?: @"";
+    }
+    NSArray *headerKeys = [[request.allHTTPHeaderFields allKeys] sortedArrayUsingSelector:@selector(compare:)];
+    NSDictionary *template = @{@"scheme":url.scheme ?: @"", @"host":url.host ?: @"",
+        @"path":url.path ?: @"", @"query":query.copy, @"headerKeys":headerKeys ?: @[],
+        @"httpMethod":request.HTTPMethod ?: @"GET"};
+    self.commentRequestTemplate = template;
+    // 日志：完整 query（含 note_id/cursor 真实值）+ header key 名。签名 header 的值不打印。
+    [XKProspect harvestLog:@"hv-request-template" detail:@{@"query":query.copy, @"headerKeys":headerKeys ?: @[],
+        @"host":url.host ?: @"", @"path":url.path ?: @""}];
 }
 
 /// 解析评论 JSON 并旁路入队。data 可以是 NSData 或已解码的 NSDictionary。
@@ -235,6 +257,9 @@ static id NHWrapURLCompletion(id originalCompletion, NSURL *URL) {
 static id NHDataTaskWithRequestCompletion(id self, SEL selector, NSURLRequest *request, id completion) {
     IMP original = NHBeginForward(self, selector);
     id wrapped = NHWrapRequestCompletion(completion, request);
+    // 记录评论请求模板（完整 query + header key），供后台 headless 复用
+    @try { [[XKNetHarvest shared] recordCommentRequest:request]; }
+    @catch (__unused NSException *e) {}
     if (!original) return nil;   // 找不到 original 不能硬调，否则递归
     id result = ((id (*)(id, SEL, id, id))original)(self, selector, request, wrapped);
     NHEndForward();
@@ -253,6 +278,8 @@ static id NHDataTaskWithURLCompletion(id self, SEL selector, NSURL *URL, id comp
 /// 不带 completion 的创建方法（delegate 模式）：拿到 task 后把 URL 关联上，
 /// 这样 didCompleteWithError 里即使 task.response 为空也能知道请求的接口路径。
 static id NHDataTaskWithRequestPlain(id self, SEL selector, NSURLRequest *request) {
+    @try { [[XKNetHarvest shared] recordCommentRequest:request]; }
+    @catch (__unused NSException *e) {}
     IMP original = NHBeginForward(self, selector);
     if (!original) return nil;
     id task = ((id (*)(id, SEL, id))original)(self, selector, request);

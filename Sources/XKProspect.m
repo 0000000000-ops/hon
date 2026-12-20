@@ -4,6 +4,7 @@
 #import "XCANativeActions.h"
 #import "XKNetHarvest.h"
 #import "XKProfilePilot.h"
+#import "XKDirectSend.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <ctype.h>
@@ -137,7 +138,8 @@ static void XKPLog(NSString *step, NSDictionary *detail) {
                             @"added", @"bytes", @"totalInBatch", @"installed", @"abiBad", @"inherited", @"missing", @"r", @"n",
                             @"batch", @"rejUid", @"rejSelf", @"rejDup", @"account", @"sampleUid",
                             @"sampleCid", @"sampleNick", @"stage", @"evReason", @"main", @"active", @"nowAccount",
-                            @"users", @"secondary", @"chatReady", @"matched", @"argA", @"argB", @"argC", @"attempt"]) {
+                            @"users", @"secondary", @"chatReady", @"matched", @"argA", @"argB", @"argC", @"attempt",
+                            @"query", @"headerKeys"]) {
         id value = event[key];
         if (value && ![value isKindOfClass:NSNull.class]) [parts addObject:[NSString stringWithFormat:@"%@=%@", key, value]];
     }
@@ -703,7 +705,25 @@ static void XKPSetDataModel(id self, SEL selector, id model) {
         return ok;
     }
 
-    // 慢速路径：陌生用户没有会话，走自动导航建会话（页面短暂跳一下）
+    // 中间路径：手工构造原生对象直接发（不跳页面，README 同思路）。
+    // XKDirectSend 内部在后台拿资料、主线程构造发送，这里用 semaphore 等结果。
+    dispatch_semaphore_t directSem = dispatch_semaphore_create(0);
+    __block BOOL directSent = NO;
+    __block NSString *directEvidence = @"";
+    [[XKDirectSend shared] sendText:text toUserID:userID
+        completion:^(BOOL ok, NSString *reason, NSString *evidence) {
+            directSent = ok; directEvidence = evidence ?: @"";
+            dispatch_semaphore_signal(directSem);
+        }];
+    long directWait = dispatch_semaphore_wait(directSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_SEC)));
+    if (directWait != 0) XKPLog(@"direct-timeout", @{@"userId":userID});
+    if (directSent) {
+        XKPLog(@"send-ok", @{@"userId":userID, @"source":@"direct"});
+        return YES;
+    }
+    XKPLog(@"direct-failed-fallback", @{@"userId":userID, @"evidence":directEvidence.length > 300 ? [directEvidence substringToIndex:300] : directEvidence});
+
+    // 慢速路径：直接构造失败，走自动导航建会话（页面短暂跳一下）
     XKPLog(@"send-via-pilot", @{@"userId":userID});
     dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
     __block BOOL sent = NO;
