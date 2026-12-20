@@ -9,6 +9,8 @@ NS_ASSUME_NONNULL_BEGIN
 + (instancetype)shared;
 - (void)install;
 - (NSDictionary *)diagnostics;
+/// 最近一次抓到的评论请求模板（query 结构 + host/path），供纯后台抓评论复用
+- (nullable NSDictionary *)commentTemplate;
 @end
 
 NS_ASSUME_NONNULL_END

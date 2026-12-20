@@ -214,6 +214,10 @@ static NSTimeInterval gNHSampleLastTime = 0;
              @"commentsFound":@(self.commentsFound), @"coverage":gNHCoverage.copy ?: @{}};
 }
 
+- (NSDictionary *)commentTemplate {
+    return self.commentRequestTemplate;
+}
+
 #pragma mark - completion 包装
 
 /// dataTaskWithRequest:completionHandler: 的 completion 签名：void(^)(NSData*, NSURLResponse*, NSError*)

@@ -1,6 +1,8 @@
 #import "XKAutoVisit.h"
 #import "XKCommon.h"
 #import "XKBlock.h"
+#import "XKHeadlessComment.h"
+#import "XKNetHarvest.h"
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -241,7 +243,16 @@ static UIButton *XKAFindButton(UIView *root, NSArray<NSString *> *keywords) {
 
 - (void)afterCommentWait {
     if (self.stopped) { [self finishAll]; return; }
-    [self report:@"本条评论区已停留，准备返回"];
+    [self report:@"本条评论区已停留，后台补抓后返回"];
+    // 纯后台补抓：用刚才评论区请求模板里的 noteId，让 App 自带签名再请求一次评论列表，
+    // XKNetHarvest 在后台抓（不跳页、不手动），验证纯后台链路可行性。
+    NSDictionary *tpl = [[XKNetHarvest shared] commentTemplate];
+    NSString *noteID = [tpl[@"query"] isKindOfClass:NSDictionary.class] ? tpl[@"query"][@"note_id"] : nil;
+    if (noteID.length && [[XKHeadlessComment shared] hasTemplate]) {
+        [[XKHeadlessComment shared] harvestCommentsForNoteID:noteID completion:^(NSUInteger cnt, NSString *reason) {
+            [self report:[NSString stringWithFormat:@"后台补抓 %lu 条 (%@)", (unsigned long)cnt, reason ?: @""]];
+        }];
+    }
     self.index += 1;
     [self popAndContinue];
 }
