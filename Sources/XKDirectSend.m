@@ -1,5 +1,6 @@
 #import "XKDirectSend.h"
 #import "XKCommon.h"
+#import "XKBlock.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <string.h>
